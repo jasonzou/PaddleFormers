@@ -219,6 +219,52 @@ class Template:
 
 
 @dataclass
+class SmolLM3Template(Template):
+    """Render the checkpoint's official template without adding a second BOS/EOS."""
+
+    @staticmethod
+    def _get_today():
+        return datetime.now().strftime("%d %B %Y")
+
+    def _encode(self, tokenizer, messages, system, tools):
+        import json
+
+        from transformers.utils.chat_template_utils import _compile_jinja_template
+
+        if not isinstance(tokenizer.chat_template, str):
+            raise ValueError("SmolLM3 requires the official chat_template.jinja from its checkpoint")
+        if len(messages) % 2:
+            raise ValueError("SmolLM3 SFT requires complete user/assistant turns")
+        compiled = _compile_jinja_template(tokenizer.chat_template)
+        # Freeze once per conversation so prompt/response renders agree at midnight.
+        today = self._get_today()
+        kwargs = dict(
+            enable_thinking=self.enable_thinking,
+            strftime_now=lambda fmt: today,
+            tools=json.loads(tools) if isinstance(tools, str) and tools else tools,
+        )
+        history = (
+            [{"role": "system", "content": system or self.default_system}] if system or self.default_system else []
+        )
+        encoded, consumed = [], []
+        for index in range(0, len(messages), 2):
+            user, assistant = messages[index : index + 2]
+            if user["role"] != "user" or assistant["role"] != "assistant":
+                raise ValueError("SmolLM3 SFT expects alternating user and assistant messages")
+            history.append(user)
+            prompt = compiled.render(messages=history, add_generation_prompt=True, **kwargs)
+            prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+            history.append(assistant)
+            full = compiled.render(messages=history, add_generation_prompt=False, **kwargs)
+            full_ids = tokenizer.encode(full, add_special_tokens=False)
+            if prompt_ids[: len(consumed)] != consumed or full_ids[: len(prompt_ids)] != prompt_ids:
+                raise ValueError("SmolLM3 template token boundaries are not prefix-stable")
+            encoded.extend([prompt_ids[len(consumed) :], full_ids[len(prompt_ids) :]])
+            consumed = full_ids
+        return encoded
+
+
+@dataclass
 class ReasoningTemplate(Template):
     r"""A template that add thought to assistant message."""
 
@@ -295,6 +341,70 @@ class GLM5ReasoningTemplate(ReasoningTemplate):
 
 
 @dataclass
+class SeedOssTemplate(ReasoningTemplate):
+    r"""Reasoning template for Seed-OSS using Seed added-token ids."""
+
+    seed_tokens = (
+        "<seed:bos>",
+        "<seed:eos>",
+        "<seed:pad>",
+        "<seed:think>",
+        "</seed:think>",
+        "<seed:cot_budget_reflect>",
+        "</seed:cot_budget_reflect>",
+        "<seed:tool_call>",
+        "</seed:tool_call>",
+    )
+    seed_token_pattern = re.compile("(" + "|".join(re.escape(token) for token in seed_tokens) + ")")
+
+    @override
+    def _convert_elements_to_ids(self, tokenizer: "PreTrainedTokenizer", elements: "SLOTS") -> list[int]:
+        token_ids = []
+        for elem in elements:
+            if isinstance(elem, str):
+                for part in filter(None, self.seed_token_pattern.split(elem)):
+                    if part in self.seed_tokens:
+                        token_ids += [tokenizer.convert_tokens_to_ids(part)]
+                    else:
+                        token_ids += tokenizer.encode(part, add_special_tokens=False)
+            elif isinstance(elem, dict):
+                token_ids += [tokenizer.convert_tokens_to_ids(elem.get("token"))]
+            elif isinstance(elem, set):
+                if "bos_token" in elem and tokenizer.bos_token_id is not None:
+                    token_ids += [tokenizer.bos_token_id]
+                elif "eos_token" in elem and tokenizer.eos_token_id is not None:
+                    token_ids += [tokenizer.eos_token_id]
+            else:
+                raise ValueError(f"Input must be string, set[str] or dict[str, str], got {type(elem)}")
+
+        return token_ids
+
+    def get_thought_word_ids(self, tokenizer: "PreTrainedTokenizer") -> list[int]:
+        r"""Get the Seed thought token ids without BPE splitting."""
+        return self._convert_elements_to_ids(tokenizer, [self.add_thought()])
+
+    @override
+    def encode_oneturn(
+        self,
+        tokenizer: "PreTrainedTokenizer",
+        messages: list[dict[str, str]],
+        system: Optional[str] = None,
+        tools: Optional[str] = None,
+    ) -> tuple[list[int], list[int]]:
+        return Template.encode_oneturn(self, tokenizer, messages, system, tools)
+
+    @override
+    def encode_multiturn(
+        self,
+        tokenizer: "PreTrainedTokenizer",
+        messages: list[dict[str, str]],
+        system: Optional[str] = None,
+        tools: Optional[str] = None,
+    ) -> list[tuple[list[int], list[int]]]:
+        return Template.encode_multiturn(self, tokenizer, messages, system, tools)
+
+
+@dataclass
 class Llama2Template(Template):
     r"""A template that fuse the system message to first user message."""
 
@@ -332,6 +442,59 @@ class Llama2Template(Template):
             elif message["role"] == Role.FUNCTION:
                 elements += self.format_function.apply(content=message["content"])
                 # Add chat sep to all except the last round
+                if i < len(messages) - 1:
+                    elements += [self.chat_sep]
+            else:
+                raise NotImplementedError("Unexpected role: {}".format(message["role"]))
+
+            encoded_messages.append(self._convert_elements_to_ids(tokenizer, elements))
+
+        return encoded_messages
+
+
+@dataclass
+class AyaTemplate(Template):
+    r"""Aya template aligned with ms-swift's built-in `aya` template.
+
+    Swift uses `system_prefix` instead of `prefix` when a system prompt exists.
+    The generic Template always emits `prefix + system`, which would add an
+    extra BOS token for Aya system conversations.
+    """
+
+    @override
+    def _encode(
+        self,
+        tokenizer: "PreTrainedTokenizer",
+        messages: list[dict[str, str]],
+        system: str,
+        tools: str,
+    ) -> list[list[int]]:
+        system = system or self.default_system
+        encoded_messages = []
+        for i, message in enumerate(messages):
+            elements = []
+
+            if i == 0:
+                if system or tools:
+                    tool_text = self.format_tools.apply(content=tools)[0] if tools else ""
+                    elements += self.format_system.apply(content=(system + tool_text))
+                else:
+                    elements += self.format_prefix.apply()
+
+            if message["role"] == Role.USER:
+                elements += self.format_user.apply(content=message["content"], idx=str(i // 2))
+            elif message["role"] == Role.ASSISTANT:
+                elements += self.format_assistant.apply(content=message["content"])
+                if "tool_calls" in message:
+                    elements += self.format_function.apply(
+                        content=message["tool_calls"], thought_words=self.thought_words
+                    )
+                if i < len(messages) - 1:
+                    elements += [self.chat_sep]
+            elif message["role"] == Role.OBSERVATION:
+                elements += self.format_observation.apply(content=message["content"])
+            elif message["role"] == Role.FUNCTION:
+                elements += self.format_function.apply(content=message["content"], thought_words=self.thought_words)
                 if i < len(messages) - 1:
                     elements += [self.chat_sep]
             else:
@@ -567,6 +730,17 @@ def get_template_and_fix_tokenizer(dataset_config) -> "Template":
 
 
 register_template(
+    name="smollm3",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}<|im_end|>\n"]),
+    suffix=["<|im_end|>"],
+    stop_words=["<|im_end|>"],
+    efficient_eos=False,
+    auto_add_bos=False,
+    template_class=SmolLM3Template,
+)
+
+register_template(
     name="default",
     format_user=StringFormatter(slots=["Human: {{content}}", {"eos_token"}, "\nAssistant:"]),
     format_assistant=StringFormatter(slots=["{{content}}", {"eos_token"}, "\n"]),
@@ -576,6 +750,49 @@ register_template(
 register_template(
     name="empty",
     format_assistant=StringFormatter(slots=["{{content}}"]),
+)
+
+register_template(
+    name="deepseek_ocr2_native",
+    format_user=StringFormatter(slots=["{{content}}"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["{{content}}\n"]),
+    format_prefix=EmptyFormatter(slots=["<｜begin▁of▁sentence｜>"]),
+    mm_plugin=get_mm_plugin(name="deepseek_ocr2_native", image_token="<image>"),
+)
+
+register_template(
+    name="molmo",
+    format_user=StringFormatter(slots=["{{content}} Assistant:"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    chat_sep="",
+    suffix=["<|endoftext|>"],
+    mm_plugin=get_mm_plugin(name="molmo", image_token="<im_patch>"),
+)
+
+register_template(
+    name="aya",
+    format_user=StringFormatter(
+        slots=[
+            (
+                "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>{{content}}<|END_OF_TURN_TOKEN|>"
+                "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"
+            )
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    # Match ms-swift's current built-in Aya template exactly. Its system_prefix
+    # is missing the closing ">" in END_OF_TURN_TOKEN on the system turn.
+    format_system=StringFormatter(slots=["<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>{{content}}<|END_OF_TURN_TOKEN|"]),
+    format_prefix=EmptyFormatter(slots=["<BOS_TOKEN>"]),
+    default_system=(
+        "You are Aya, a brilliant, sophisticated, multilingual AI-assistant trained to assist human users by providing "
+        "thorough responses. You are able to interact and respond to questions in 23 languages and you are powered by "
+        "a multilingual model built by Cohere For AI."
+    ),
+    chat_sep="<|END_OF_TURN_TOKEN|>",
+    suffix=["<|END_OF_TURN_TOKEN|>"],
+    template_class=AyaTemplate,
 )
 
 # copied from chatml template
@@ -639,6 +856,22 @@ register_template(
 )
 
 register_template(
+    name="minimax",
+    format_user=StringFormatter(
+        slots=[
+            "<beginning_of_sentence>user name=user\n{{content}}<end_of_sentence>\n"
+            "<beginning_of_sentence>ai name=assistant\n"
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(
+        slots=["<beginning_of_sentence>system ai_setting=assistant\n{{content}}<end_of_sentence>\n"]
+    ),
+    chat_sep="<end_of_sentence>\n",
+    suffix=["<end_of_sentence>"],
+)
+
+register_template(
     name="paddleocr_vl",
     format_user=StringFormatter(slots=["User: {{content}}\nAssistant: "]),
     format_assistant=StringFormatter(slots=["{{content}}"]),
@@ -646,6 +879,39 @@ register_template(
     format_prefix=EmptyFormatter(slots=["<|begin_of_sentence|>"]),
     chat_sep="<|end_of_sentence|>",
     mm_plugin=get_mm_plugin(name="paddleocr_vl", image_token="<|IMAGE_PLACEHOLDER|>"),
+)
+
+register_template(
+    name="mistral3",
+    format_user=StringFormatter(slots=["[INST]{{content}}[/INST]"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["[SYSTEM_PROMPT]{{content}}[/SYSTEM_PROMPT]"]),
+    format_prefix=EmptyFormatter(slots=["<s>"]),
+    chat_sep="</s>",
+    suffix=["</s>"],
+    mm_plugin=get_mm_plugin(name="pixtral", image_token="[IMG]"),
+)
+
+register_template(
+    name="aya_vision",
+    format_user=StringFormatter(
+        slots=[
+            "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>{{content}}<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|><|START_RESPONSE|>"
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>{{content}}<|END_OF_TURN_TOKEN|>"]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="default"),
+    format_observation=StringFormatter(
+        slots=[
+            "<|START_OF_TURN_TOKEN|><|USER_TOKEN|>{{content}}<|END_OF_TURN_TOKEN|><|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|><|START_RESPONSE|>"
+        ]
+    ),
+    format_tools=ToolFormatter(tool_format="default"),
+    format_prefix=EmptyFormatter(slots=[{"bos_token"}]),
+    chat_sep="<|END_RESPONSE|><|END_OF_TURN_TOKEN|>",
+    suffix=["<|END_RESPONSE|><|END_OF_TURN_TOKEN|>"],
+    mm_plugin=get_mm_plugin(name="aya_vision", image_token="<image>"),
 )
 
 # copied from chatml template
@@ -662,6 +928,42 @@ register_template(
     default_system="You are Qwen, created by Alibaba Cloud. You are a helpful assistant.",
     chat_sep="<|im_end|>\n",
     suffix=["<|im_end|>\n"],
+)
+
+
+register_template(
+    name="fast_vlm",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_observation=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    default_system="You are a helpful assistant.",
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+    mm_plugin=get_mm_plugin(name="fast_vlm", image_token="<image>"),
+)
+
+
+register_template(
+    name="lfm2_vl",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_observation=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_prefix=EmptyFormatter(slots=[{"bos_token"}]),
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+    mm_plugin=get_mm_plugin(name="lfm2_vl", image_token="<image>"),
+)
+
+
+register_template(
+    name="telechat",
+    format_user=StringFormatter(slots=["<_user>{{content}}<_bot>"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<_system>{{content}}"]),
+    suffix=["<_end>"],
+    chat_sep="<_end>",
 )
 
 
@@ -708,6 +1010,10 @@ register_template(
     ),
     format_tools=ToolFormatter(tool_format="qwen3_5"),
     stop_words=["<|im_end|>"],
+    # ``format_assistant`` already emits ``<|im_end|>`` inline, so the dataset
+    # must not append a dynamic EOS on top of it.
+    efficient_eos=False,
+    grounding_plugin=get_grounding_plugin(name="base", norm_bbox="norm1000"),
     mm_plugin=get_mm_plugin(name="qwen3_vl", image_token="<|image_pad|>", video_token="<|video_pad|>"),
     template_class=ReasoningTemplate,
 )
@@ -724,6 +1030,8 @@ register_template(
     ),
     format_tools=ToolFormatter(tool_format="qwen3_5"),
     stop_words=["<|im_end|>"],
+    efficient_eos=False,
+    grounding_plugin=get_grounding_plugin(name="base", norm_bbox="norm1000"),
     mm_plugin=get_mm_plugin(name="qwen3_vl", image_token="<|image_pad|>", video_token="<|video_pad|>"),
 )
 
@@ -746,6 +1054,23 @@ register_template(
 )
 
 
+register_template(
+    name="ovis2",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="qwen"),
+    format_observation=StringFormatter(
+        slots=["<|im_start|>user\n<tool_response>\n{{content}}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"]
+    ),
+    format_tools=ToolFormatter(tool_format="qwen"),
+    default_system="You are a helpful assistant.",
+    suffix=["<|im_end|>\n"],
+    chat_sep="<|im_end|>\n",
+    mm_plugin=get_mm_plugin(name="ovis2", image_token="<IMG_ATOM>"),
+)
+
+
 # copied from qwen template
 register_template(
     name="qwen3_vl",
@@ -761,6 +1086,41 @@ register_template(
     suffix=["<|im_end|>\n"],
     mm_plugin=get_mm_plugin(name="qwen3_vl", image_token="<|image_pad|>", video_token="<|video_pad|>"),
     template_class=ReasoningTemplate,
+)
+
+
+# InternVL3.5 chat_template: Qwen ChatML without a default system prompt
+register_template(
+    name="internvl3_5",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="qwen"),
+    format_observation=StringFormatter(
+        slots=["<|im_start|>user\n<tool_response>\n{{content}}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"]
+    ),
+    format_tools=ToolFormatter(tool_format="qwen"),
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+    mm_plugin=get_mm_plugin(name="internvl", image_token="<IMG_CONTEXT>"),
+)
+
+
+# InternVL3 chat_template: the same ChatML format with the default system prompt of the `internvl2_5` conversation
+register_template(
+    name="internvl3",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="qwen"),
+    format_observation=StringFormatter(
+        slots=["<|im_start|>user\n<tool_response>\n{{content}}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"]
+    ),
+    format_tools=ToolFormatter(tool_format="qwen"),
+    default_system="你是书生·万象，英文名是InternVL，是由上海人工智能实验室、清华大学及多家合作单位联合开发的多模态大语言模型。",
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+    mm_plugin=get_mm_plugin(name="internvl", image_token="<IMG_CONTEXT>"),
 )
 
 
@@ -900,6 +1260,16 @@ register_template(
     chat_sep="<｜end▁of▁sentence｜>",
 )
 
+register_template(
+    name="hunyuan",
+    format_user=StringFormatter(slots=["<｜hy_User｜>{{content}}<｜hy_Assistant｜>"]),
+    format_assistant=StringFormatter(slots=["{{content}}", {"eos_token"}]),
+    format_prefix=EmptyFormatter(slots=[{"bos_token"}]),
+    # ``format_assistant`` already emits the EOS inline, so the dataset must
+    # not append a dynamic EOS on top of it.
+    efficient_eos=False,
+)
+
 
 def _get_gpt_oss_prefix():
     today = datetime.now().strftime("%Y-%m-%d")
@@ -920,6 +1290,36 @@ register_template(
     chat_sep="<|end|>",
     default_system="You are ChatGPT, a large language model trained by OpenAI.",
     template_class=Template,
+)
+
+register_template(
+    name="seed_oss",
+    format_user=StringFormatter(
+        slots=[
+            {"token": "<seed:bos>"},
+            "user\n{{content}}",
+            {"token": "<seed:eos>"},
+            {"token": "<seed:bos>"},
+            "assistant\n",
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=[{"token": "<seed:bos>"}, "system\n{{content}}", {"token": "<seed:eos>"}]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="seed_oss"),
+    format_observation=StringFormatter(
+        slots=[
+            {"token": "<seed:bos>"},
+            "tool\n{{content}}",
+            {"token": "<seed:eos>"},
+            {"token": "<seed:bos>"},
+            "assistant\n",
+        ]
+    ),
+    format_tools=ToolFormatter(tool_format="seed_oss"),
+    chat_sep="<seed:eos>",
+    suffix=["<seed:eos>"],
+    thought_words=("<seed:think>", "</seed:think>"),
+    template_class=SeedOssTemplate,
 )
 
 register_template(
@@ -949,6 +1349,46 @@ register_template(
     chat_sep="<|eot_id|>",
 )
 
+register_template(
+    name="llama4_vl",
+    format_user=StringFormatter(
+        slots=[
+            ("<|header_start|>user<|header_end|>\n\n{{content}}<|eot|>" "<|header_start|>assistant<|header_end|>\n\n")
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|header_start|>system<|header_end|>\n\n{{content}}<|eot|>"]),
+    format_function=FunctionFormatter(slots=["{{content}}"], tool_format="llama4"),
+    format_observation=StringFormatter(
+        slots=[
+            (
+                "<|header_start|>ipython<|header_end|>\n\n{{content}}<|eot|>"
+                "<|header_start|>assistant<|header_end|>\n\n"
+            )
+        ]
+    ),
+    format_tools=ToolFormatter(tool_format="llama4"),
+    format_prefix=EmptyFormatter(slots=[{"bos_token"}]),
+    suffix=["<|eot|>"],
+    chat_sep="<|eot|>",
+    mm_plugin=get_mm_plugin(
+        name="llama4",
+        image_token="<|image|>",
+        masked_tokens=[
+            "<|image|>",
+            "<|image_start|>",
+            "<|image_end|>",
+            "<|patch|>",
+            "<|tile_x_separator|>",
+            "<|tile_y_separator|>",
+        ],
+    ),
+)
+
+
+# The text-only template must not require a multimodal processor.
+TEMPLATES["llama4"] = deepcopy(TEMPLATES["llama4_vl"])
+TEMPLATES["llama4"].mm_plugin = get_mm_plugin(name="base")
 
 # copied from gemma template
 register_template(
@@ -965,16 +1405,48 @@ register_template(
     template_class=Llama2Template,
 )
 
+# Gemma3 uses the Gemma conversation format plus expanded image tokens.
+TEMPLATES["gemma3"] = deepcopy(TEMPLATES["gemma"])
+TEMPLATES["gemma3"].mm_plugin = get_mm_plugin(name="gemma3", image_token="<start_of_image>")
+
+register_template(
+    name="granite",
+    format_user=StringFormatter(
+        slots=[
+            "<|start_of_role|>user<|end_of_role|>{{content}}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+        ]
+    ),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|start_of_role|>system<|end_of_role|>{{content}}<|end_of_text|>\n"]),
+    format_observation=StringFormatter(
+        slots=[
+            "<|start_of_role|>tool_response<|end_of_role|>{{content}}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>"
+        ]
+    ),
+    default_system="You are Granite, developed by IBM. You are a helpful AI assistant.",
+    suffix=["<|end_of_text|>"],
+    chat_sep="<|end_of_text|>\n",
+)
+
 
 register_template(
     name="phi4",
-    format_user=StringFormatter(
-        slots=["<|im_start|>user<|im_sep|>{{content}}<|im_end|><|im_start|>assistant<|im_sep|>"]
-    ),
+    format_user=StringFormatter(slots=["<|user|>{{content}}<|end|><|assistant|>"]),
     format_assistant=StringFormatter(slots=["{{content}}"]),
-    format_system=StringFormatter(slots=["<|im_start|>system<|im_sep|>{{content}}<|im_end|>"]),
-    suffix=["<|im_end|>"],
-    chat_sep="<|im_end|>",
+    format_system=StringFormatter(slots=["<|system|>{{content}}<|end|>"]),
+    chat_sep="<|end|>",
+    suffix=["<|end|>"],
+    template_class=ReasoningTemplate,
+)
+
+register_template(
+    name="phi4_nothink",
+    format_user=StringFormatter(slots=["<|user|>{{content}}<|end|><|assistant|>"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|system|>{{content}}<|end|>"]),
+    chat_sep="<|end|>",
+    suffix=["<|end|>"],
+    enable_thinking=None,
 )
 
 # copied from deepseekv3 template
@@ -988,10 +1460,81 @@ register_template(
 )
 
 register_template(
+    name="phi4_multimodal",
+    format_user=StringFormatter(slots=["<|user|>\n{{content}}<|end|>\n<|assistant|>\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|system|>\n{{content}}<|end|>\n"]),
+    format_observation=StringFormatter(
+        slots=["<|user|>\n<tool_response>\n{{content}}\n</tool_response><|end|>\n<|assistant|>\n"]
+    ),
+    suffix=["<|end|>"],
+    chat_sep="<|end|>\n",
+    auto_add_bos=False,
+    mm_plugin=get_mm_plugin(
+        name="phi4_multimodal",
+        image_token="<|endoftext10|>",
+        audio_token="<|endoftext11|>",
+    ),
+)
+
+register_template(
     name="glm_ocr",
     format_user=StringFormatter(slots=["<|user|>\n{{content}}\n"]),
     format_assistant=StringFormatter(slots=["{{content}}"]),
     format_prefix=EmptyFormatter(slots=["[gMASK]<sop>"]),
     chat_sep="<|assistant|>\n",
     mm_plugin=get_mm_plugin(name="glm_ocr", image_token="<|image|>"),
+)
+
+# Kimi-K3 XTML chat format, non-thinking channel. One <|media_pad|> per image is
+# expanded inside the model, hence expand_mm_tokens=False.
+register_template(
+    name="kimi_k3",
+    format_system=StringFormatter(
+        slots=['<|open|>message role="system"<|sep|>{{content}}<|close|>message<|sep|><|end_of_msg|>']
+    ),
+    format_user=StringFormatter(
+        slots=[
+            '<|open|>message role="user"<|sep|>{{content}}<|close|>message<|sep|><|end_of_msg|>'
+            '<|open|>message role="assistant"<|sep|><|open|>response<|sep|>'
+        ]
+    ),
+    format_assistant=StringFormatter(
+        slots=["{{content}}<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>"]
+    ),
+    mm_plugin=get_mm_plugin(name="kimi_k3", image_token="<|media_pad|>"),
+)
+register_template(
+    name="internlm2_5",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}<|im_end|>\n"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_prefix=EmptyFormatter(slots=["<s>"]),
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+    enable_thinking=None,
+)
+
+register_template(
+    name="internlm3",
+    format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
+    format_prefix=EmptyFormatter(slots=["<s>"]),
+    chat_sep="<|im_end|>\n",
+    suffix=["<|im_end|>\n"],
+)
+
+register_template(
+    name="gemma4",
+    format_user=StringFormatter(slots=["<|turn>user\n{{content}}<turn|>\n<|turn>model\n"]),
+    format_assistant=StringFormatter(slots=["{{content}}"]),
+    format_system=StringFormatter(slots=["<|turn>system\n{{content}}<turn|>\n"]),
+    format_observation=StringFormatter(slots=["<|turn>tool\n{{content}}<turn|>\n<|turn>model\n"]),
+    format_prefix=EmptyFormatter(slots=[{"bos_token"}]),
+    chat_sep="<turn|>\n",
+    suffix=["<turn|>"],
+    stop_words=["<turn|>"],
+    thought_words=("<|channel>thought\n", "\n<channel|>"),
+    template_class=Llama2Template,
 )

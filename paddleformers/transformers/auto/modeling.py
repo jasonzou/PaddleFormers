@@ -53,40 +53,88 @@ __all__ = [
 
 MAPPING_NAMES = OrderedDict(
     [
+        ("DeepseekOcr2", "deepseek_ocr2"),
+        ("AyaVision", "aya_vision"),
+        ("Cohere2", "cohere2"),
         ("DeepseekV3", "deepseek_v3"),
         ("DeepseekV32", "deepseek_v32"),
+        ("PaliGemma2", "paligemma2"),
+        ("FastVlm", "fast_vlm"),
+        ("DiffTransformer", "diff_transformer"),
         ("Ernie4_5", "ernie4_5"),
         ("Ernie4_5_Moe", "ernie4_5_moe"),
         ("Ernie4_5_VLMoe", "ernie4_5_moe_vl"),
         ("PaddleOCRVL", "paddleocr_vl"),
+        ("Mistral", "mistral"),
+        ("Lfm2Vl", "lfm2_vl"),
+        ("Lfm2", "lfm2"),
+        ("HunYuanDenseV1", "hunyuan"),
         ("Llama", "llama"),
+        ("Telechat", "telechat"),
+        ("Llama4", "llama4"),
+        ("MiMo", "mimo"),
         ("KimiK2", "kimi_k2"),
+        ("KimiK3", "kimi_k3"),
         ("Qwen2", "qwen2"),
         ("Qwen2_5_VL", "qwen2_5_vl"),
         ("Qwen2Moe", "qwen2_moe"),
         ("Qwen3", "qwen3"),
         ("Qwen3Moe", "qwen3_moe"),
         ("Qwen3Next", "qwen3_next"),
+        ("FalconH1", "falcon_h1"),
         ("Qwen3VL", "qwen3_vl"),
         ("Qwen3VLMoe", "qwen3_vl_moe"),
         ("Qwen3_5Moe", "qwen3_5"),
         ("Qwen3_5", "qwen3_5"),
+        ("Mistral3", "mistral3"),
+        ("Pixtral", "pixtral"),
         ("Glm4Moe", "glm4_moe"),
         ("GlmMoeDsa", "glm_moe_dsa"),
+        ("MiniMax", "minimax"),
         ("MiniMaxM2", "minimax_m2"),
+        ("MiniCPM", "minicpm"),
         ("DeepseekV4", "deepseek_v4"),
         ("GptOss", "gpt_oss"),
+        ("MiniCPM3", "minicpm3"),
+        ("SmolLM3", "smollm3"),
+        ("SeedOss", "seed_oss"),
+        ("Cohere", "cohere"),
+        ("Granite", "granite"),
+        ("GraniteMoeHybrid", "granitemoehybrid"),
         ("Phi3", "phi3"),
-        ("Gemma3", "gemma3_text"),
+        ("Phi4MM", "phi4_multimodal"),
+        ("Phi4Multimodal", "phi4_multimodal"),
+        ("Phi4MultimodalAudio", "phi4_multimodal"),
+        ("Phi4MultimodalVision", "phi4_multimodal"),
+        ("Phi4", "phi4"),
+        ("Gemma3", "gemma3"),
+        ("Gemma3Text", "gemma3_text"),
+        ("SiglipVision", "siglip_vision_model"),
+        ("Gemma4Moe", "gemma4_moe"),
         ("Glm4vMoe", "glm4v_moe"),
         ("GlmOcr", "glm_ocr"),
+        ("OpenELM", "openelm"),
+        ("StableLm", "stablelm"),
+        ("Molmo", "molmo"),
+        ("Olmo2", "olmo2"),
+        ("Ovis2", "ovis2"),
+        ("Olmo3", "olmo3"),
+        ("InternLM", "internlm"),
+        ("InternLM3", "intern_lm3"),
+        ("InternLM2", "intern"),
+        ("InternVLChat", "internvl"),
     ]
 )
 
 MAPPING_SPACIAL_KEY = OrderedDict(
-    [("Gemma3", "Gemma3Text"), ("Ernie4_5_VLMoe", "Ernie4_5_VLMoeForConditionalGeneration")]
+    [
+        ("Gemma3", "Gemma3"),
+        ("Ernie4_5_VLMoe", "Ernie4_5_VLMoeForConditionalGeneration"),
+        ("Llama4", "Llama4Text"),
+        ("Phi4MM", "Phi4Multimodal"),
+    ]
 )
-CONFIGURATION_MODEL_MAPPING = OrderedDict([((), "Gemma3TextModel")])
+CONFIGURATION_MODEL_MAPPING = OrderedDict([((), "Gemma3ForConditionalGeneration")])
 
 MAPPING_TASKS = OrderedDict(
     [
@@ -159,7 +207,13 @@ class _BaseAutoModelClass:
 
     # TODO: Refactor into AutoConfig when available
     @classmethod
-    def _get_model_class_from_config(cls, pretrained_model_name_or_path, config_file_path, config=None, is_lora=False):
+    def _get_model_class_from_config(
+        cls,
+        pretrained_model_name_or_path,
+        config_file_path,
+        config=None,
+        is_lora=False,
+    ):
         if config is None:
             with io.open(config_file_path, encoding="utf-8") as f:
                 config = json.load(f)
@@ -177,17 +231,25 @@ class _BaseAutoModelClass:
         # such as QWen and QWen2MOE, QWen2MOE is the longest prefix of QWen2MOEModel
         model_name = None
         SORTED_MAPPING_NAMES = dict(sorted(MAPPING_NAMES.items(), key=lambda x: len(x[0]), reverse=True))
-        if init_class:
+        if model_name is None and init_class:
             for model_flag, name in SORTED_MAPPING_NAMES.items():
                 if model_flag in init_class:
                     model_name = model_flag + "Model"
                     break
-        else:
+        if model_name is None and init_class == "PaliGemmaForConditionalGeneration":
+            model_name = "PaliGemma2ForConditionalGenerationModel"
+        if model_name is None and init_class is None:
             # From pretrained_model_name_or_path
             for model_flag, name in SORTED_MAPPING_NAMES.items():
                 if type(pretrained_model_name_or_path) is str and name in pretrained_model_name_or_path.lower():
                     model_name = model_flag + "Model"
                     break
+        if init_class == "PaliGemmaForConditionalGeneration":
+            import_class = importlib.import_module("paddleformers.transformers.paligemma2.modeling")
+            return getattr(import_class, "PaliGemma2ForConditionalGeneration")
+        if init_class == "Llama4ForConditionalGeneration":
+            import_class = importlib.import_module("paddleformers.transformers.llama4.multimodal")
+            return getattr(import_class, "Llama4ForConditionalGeneration")
         if model_name is None:
             # Try to get model class from config class
             if not isinstance(config, PretrainedConfig) and pretrained_model_name_or_path is not None:
@@ -205,10 +267,10 @@ class _BaseAutoModelClass:
         try:
             model_class = getattr(import_class, init_class)
             return model_class
-        except AttributeError:
-            model_class = getattr(import_class, init_class + "Deprecated")
-            return model_class
         except AttributeError as err:
+            deprecated = getattr(import_class, init_class + "Deprecated", None)
+            if deprecated is not None:
+                return deprecated
             try:
                 new_import_class = importlib.import_module(f"paddleformers.transformers.{class_name}")
                 model_class = getattr(new_import_class, init_class)
@@ -295,7 +357,11 @@ class _BaseAutoModelClass:
                 is_lora = kwargs.get("config").get("is_lora", False)
             else:
                 is_lora = False
-            model_class = cls._get_model_class_from_config(pretrained_model_name_or_path, config_file, is_lora=is_lora)
+            model_class = cls._get_model_class_from_config(
+                pretrained_model_name_or_path,
+                config_file,
+                is_lora=is_lora,
+            )
             logger.info(f"We are using {model_class} to load '{pretrained_model_name_or_path}'.")
             return model_class.from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
         else:
